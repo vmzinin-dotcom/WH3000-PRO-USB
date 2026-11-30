@@ -1,0 +1,825 @@
+# Huasifei WH3000 Pro eMMC: USB RM520N-GLAA and FM350-GL (QModem), Compal RXM-G1 (ModemManager).
+name: Huasifei WH3000 Pro eMMC USB Unified v1.0 + APK repository
+'on':
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-usb-repository.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Prepare hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          # These are preinstalled SDKs on the disposable GitHub-hosted runner.
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3 python3-setuptools python3-pyelftools rsync swig unzip zlib1g-dev file wget curl ccache zstd patch subversion libelf-dev
+          df -h
+      - name: Build firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v25.12.6 https://github.com/openwrt/openwrt.git openwrt
+          cd openwrt
+          # Pin all sources.
+          cat > feeds.conf <<'FEED_LIST'
+          src-git packages https://git.openwrt.org/feed/packages.git^093d551675b1119a06ef224d419905e8d6b2af1a
+          src-git luci https://git.openwrt.org/project/luci.git^75a306df84a020c57a631ef5b4c02ace56d93387
+          src-git routing https://git.openwrt.org/feed/routing.git^48c808034414a2112cf9d5261a20a320e8d0d170
+          src-git telephony https://git.openwrt.org/feed/telephony.git^2618106d5846a4a542fdf5809f0d3ed228ce439b
+          src-git video https://github.com/openwrt/video.git^094bf58da6682f895255a35a84349a79dab4bf95
+          src-git-full qmodem https://github.com/FUjr/QModem.git^cf4185da37e4b4c55d91508b359baaccb0ed8a86
+          FEED_LIST
+          ./scripts/feeds update -a
+          test "$(git -C feeds/qmodem rev-parse HEAD)" = cf4185da37e4b4c55d91508b359baaccb0ed8a86
+          patch -d feeds/qmodem -p1 <<'SCAN_PATCH'
+          --- a/application/modem_scan/src/modem_scand.c
+          +++ b/application/modem_scan/src/modem_scand.c
+          @@ -605,6 +605,10 @@
+           	snprintf(pid_path, sizeof(pid_path), "%s/idProduct", slot_path);
+           	read_file_trim(vid_path, res->vid, sizeof(res->vid));
+           	read_file_trim(pid_path, res->pid, sizeof(res->pid));
+          +	/* Compal is owned by ModemManager, never probe its AT ports. */
+          +	if (!strcmp(res->vid, "05c6") &&
+          +	    (!strcmp(res->pid, "9091") || !strcmp(res->pid, "90db")))
+          +		return;
+           	load_port_rule(res->vid, res->pid, &rule);
+           	if (rule.option_driver) {
+           		res->option_driver = 1;
+          SCAN_PATCH
+          patch -d feeds/packages -p1 <<'MM_FILTER'
+          --- a/net/modemmanager/files/usr/share/ModemManager/modemmanager.common
+          +++ b/net/modemmanager/files/usr/share/ModemManager/modemmanager.common
+          @@ -123,6 +123,16 @@
+           	local name="$2"
+           	local subsystem="$3"
+           	local sysfspath="$4"
+          +
+          +	# Only Compal USB QMI devices are managed by MM on these builds.
+          +	# Removal events for previously tracked ports are still delivered.
+          +	if [ "$action" = add ]; then
+          +		/usr/libexec/compal-is-usb "$sysfspath" >/dev/null || return 1
+          +	elif [ "$action" = remove ]; then
+          +		grep -qs "${name},${subsystem}," "${MODEMMANAGER_EVENTS_CACHE}" || return 1
+          +	else
+          +		return 1
+          +	fi
+           
+           	# Do not save virtual devices
+           	local virtual result
+          MM_FILTER
+          sed -i 's/^PKG_RELEASE:=11$/PKG_RELEASE:=12/' feeds/packages/net/modemmanager/Makefile
+          grep -Fxq 'PKG_RELEASE:=12' feeds/packages/net/modemmanager/Makefile
+          # Bind only the verified AT interface of Compal; preserve QMI and ADB.
+          cat > target/linux/mediatek/patches-6.12/999-05-compal-usb-at.patch <<'COMPAL_PATCH'
+          --- a/drivers/usb/serial/option.c
+          +++ b/drivers/usb/serial/option.c
+          @@ -647,6 +647,11 @@
+           
+           
+           static const struct usb_device_id option_ids[] = {
+          +	/* Compal RXM-G1: AT interface only. Never claim QMI or ADB. */
+          +	{ USB_DEVICE_AND_INTERFACE_INFO(0x05c6, 0x9091, 0xff, 0x00, 0x00),
+          +	  .driver_info = RSVD(0) | RSVD(2) | RSVD(3) | RSVD(4) | RSVD(5) | RSVD(6) | RSVD(7) },
+          +	{ USB_DEVICE_AND_INTERFACE_INFO(0x05c6, 0x90db, 0xff, 0x00, 0x00),
+          +	  .driver_info = RSVD(0) | RSVD(2) | RSVD(3) | RSVD(4) | RSVD(5) | RSVD(6) | RSVD(7) },
+           	{ USB_DEVICE(OPTION_VENDOR_ID, OPTION_PRODUCT_COLT) },
+           	{ USB_DEVICE(OPTION_VENDOR_ID, OPTION_PRODUCT_RICOLA) },
+           	{ USB_DEVICE(OPTION_VENDOR_ID, OPTION_PRODUCT_RICOLA_LIGHT) },
+          COMPAL_PATCH
+          ./scripts/feeds install -a
+          # Separate DNS readiness guard and fixed-version B4 binary package.
+          mkdir -p package/local
+          base64 -d <<'USB_ARCHIVE' | tar -xz -C package/local
+          H4sICPRpDWsC/3BhY2thZ2VzLnRhcgDtvdtyG0mWIJivGV/hiVQ3iUzcCZIiVaxtiIQkblEkm6Qy
+          O1eVzQ0gHEQUAxHIuJBCSjKr2Vmbi/XatM3aPuzDXP+gpmZqu6d7etZsv0D5C/Mley7uHh4ASGVm
+          paiqVqDKUgTCw/348ePn7scbzUbzz47dF0+k68n4o3fyafHnpn9brbVu/jf+3m512p2PxIuP7uCT
+          Jakbw/AffZifzn0xSf2J3Glvbq1vrbe2WmuNrXanvb6x4XxUfv7Rfwbd5jsfAzf15vo6/tveXG/Z
+          /5o9315fa621Wt3uJu3/tc31j8T6Xe5/90KG6S3t3vb8j/TTKPl/yf9L/v8h8/+n7qUc+YF8p/x/
+          o9u9if+vtdfW5vh/p7UG/L91l/v/A+X/fjgMMk+Ke6tnR8d7+yfVZpwFMmlMLh3n+BePzw97T/vb
+          O4Muffmif3K6f3S4vdNubLUabfrtpH/Q751CG/56sL/bP8Svj48P6muNVj0Kgxk9OT16drJLfdUD
+          P8xe1N14stFtAPYbF99aLc6fnRxs74zTdJpsN5sXfjrOBo1hNGnuuaEvgwP3Ks6SsR82gXRjGUg3
+          kUnTi67DIHK95tW9VQvSKvX7pHf6BOAb3F/rtIebcuhutN21jdFaZ621vrm+tiU3Wmtr0m0PB5tu
+          a+R23ZaUbfqh0x21up3RaCC7I+rq4bP9g71zwNP2zr1V86Xa5FERWdX6EggeHfQen27vhFGYjN1Y
+          ek6O9v3D3YNne33uZuoOL4HQCPsebMpQimP+CWbrCHHa3z2jBQhlCl93e2f9x0cnX23vHMr0Ooov
+          4bez/bMDwPLDrgj5N4GdylRM42gokySKxTXgVFzLgXi2Dy98f3RD473+cf9wD6byZ64bD8cbXfH5
+          0K0PstALJPyZxYH4/FffiM8vJ5FXD0dp/ZtMZtL6Hrqp9Q3GmVo/wPcwTGOAd8lPdZgPEM6l9XoK
+          c3oxs35IIpoq/5BmofrLn9LAjgwBqQazDzM/8JrHsZzCkjgfTy49Pxb1qeD1yxfX+RhoVNRffDuC
+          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
+          fChgbcSb3wp68jfMRhBTapuK//HP/k/x5v9+8w8wU+j2u/8dnv9X2Ot/Bf39O2jwT777p/RfwAb8
+          9a+++5cEgx4CvvwdrAfj/rff/RXABowCAP5raIqv/TXgq4YoJrJ4XXPE2A29QJ66V7I3nQazbSz8
+          Xct/tL+fyESm9IODGC+Vq9L+K+2/PyL7b31rvbXVWmtste5vtbvl/V8fwgeU8boXjesXmRt7zXe3
+          /7+X/6/V6nY3cf931tfapf+v5P8l/79j/19ra3Or0Vnf7LZb5fn/D4//P3UvJboBf/r9f4v/r93q
+          5vXfup01PP/RgQ1Z+v/u4OOHwyDzpLi3enZ0vLd/Um3GWQD2/uTSOf7F4/PD3tP+9k6BSOj3L/on
+          p/tHh9s77Uar0aKfTvoH/d4ptG7T14P93f4hfn18fFDvNFr1KAxm9OTRQe/x6fZOGIV0zthzchj2
+          D3cPnu31zwmQqTu8BKwjKI4HZBlKccw/NYsACXHa3z0jcEKZwtfd3ln/8dHJV9s7hzK9juJL+O1s
+          /+wAoEHTPY6yVMZi7/BU4OFV6DhJBFiwYuQGwQCGgOZ7/eP+4R6A+fk4TadJ3QuT+jSOXszE5/Dn
+          xE2+gUYwm97J7pPtHXjPQafkyED6MPMDr3kcyylM0fl4cun5sahPYY6IgofP9g/2aJbqtcJb6G+A
+          TTjX49K5N/0Q6BdG/xiRd3rWOzigbmGcdhV/3D2uioZy7Tfo16bu996qxIuh8J7rIOCh1Ri1whjV
+          aikJSvu/1P8+GPv//lan2+5slrv+g9P/WE68f/t/bQPrf5T2f8n/S/5f8v/yc7f8X6bD5k+9/38Y
+          /+92y/O/Jf8v+f/d8n/L/7vRWS/jfx8y//dDP238RAHBH5L/z/7f9Y1WGf8r+X/J/0v+X37eJ/8v
+          PH5X/H8D9n+B/3fgeVn/9U4+n37SHPhhMxkLWvZ42BhGk0kUOqdnvZOznU4b/jg63ml3nWen/fPj
+          k6PdvZ22gzhLzxMZX/lDuVoVnAY/dBMpKhhPSkUznUybySzxw1HUHERAPeeYoi46P2968qqJSaLV
+          ivBDMc7cxB9Jv3Y9BvuvhUG2upxMhq+WPHg19q9kGoW18Tr8MqmKBw/EZ1WdvduCbzJxhwQLtB56
+          59FUhucUIguH0vo9ken51I3dicDZYujPYAHrHwf+QL6Qw4Uw4+LrsUym7nW49FmSelGWivZND2Uc
+          Fx4OgyiRObR3Uy63lP+l/F8m/zfb5fm/D1n+4wlAT47cLEh/74DQD7f/Nlul/VfafyX/L/l/+fkD
+          4P9bW3XV7t3Yf+utefsPvpX2353af877st7kCz/NbTd/JD4RQHyi/o24kKmYy77EY6Aj/6IB5HgO
+          5HiuMzZFDtgDgee5ya7CfpLv38lOW7x6xfC0zftoIPoLXcw1tF0m8y1liKd8rRdGvnOji2WxNaPn
+          nfHiUv6X8r/M/yjlvy3/0QX2U+//H5r/0S3v//2A7L/y/sf3xv83l9p/62tl+d8Pmv/rEMid8n/j
+          /9so738q+X/J/0v+X37eM///KRJA3sL/u52Nzrz/r7tR+v/u2P/3qTgxh6GHYzm8TATWhkzHUrC/
+          LIulJ4Jo6AaCPVueH8thGsxqIoxSoY5FN5yGQOpp6vptSQM6ly+mUZyKg93z3sHBzq4zceNLGe+Q
+          n1GTGJ7Fnjkj1w9gpGSn5cAogzwhwqSZMAjD0cVO5V67IlzPiwX1Dm9lQcqpKATxOXoQ6XnlHrSv
+          iMBPUhmeq5+Uf5u+VuZfox6Lr6mfQvkipb/5HfN1597qqvnyebtapcfP4Y2xdIN0PKuIHdESX6Nz
+          T6es2HkzBIbw2XWJn1aD/lelKey0O5v0vf3ggWmxva0ebm/rn00GjOqVAEVX7crKq8+ef9Kqb319
+          Q8rMc9O6fiFFGwD90z+1fwyk2FhfX1tfMgPGPKzHapgEUXSZTUU9nU3lTk/UCTWmE5Q1UZbudASs
+          dxrPdtoCk3Su47QRxRcGC0VH8/xwn4oend7HBCQZEwaQamGSeviVRIxJoxF+QtTpiiSj8pajLBBu
+          mFzLuKFyb/wwHYmVP0l+Ga7A+DwVGFO415dipfmXh+5Ebjdf8js77dfqbURO8y97PPT28+fbydQd
+          yu2vv/78OeL48182lv/bfBldYi/9w72X5Nv9JLp8vYK9KSrZaTtWwcmW89q5HgNbFtsPhBfRI39E
+          y7L6w93kgMtPdmhpX73SRPTJ9/Bee5ZTnYCbiPoIQOBtXDG/W5tX/5QEUk7FuvmOdRz9MONsrJFv
+          b7sgcr35mcxvS67bqH7RPOdcNVAPVz5bsfHEv+LmW6mvMPE+F/VvrSdf38n0EHyb5ehJ2EzJbHJ6
+          UVNEa47RrLfW1+yeRxHwzuFYFBnmUlQqnFgcqb0w/SXTpNc+KWBl4TX8pFEGcCxiTvVxG6URrYYJ
+          zDDwh7MlfTPvv8AaovVUKKkhKnvREwFcwB/5SKYyHMazaQqSChmECxLoShbBkEEiF/q9acX15/sD
+          XnhVEYD1pwwIlbci0uAfBIr+28gTaxH1M2bYnaULctvEfuSkbliDLHSvACBkFwCHnACluvFM6ArF
+          tB6aDxXhWEJvClvqH73JvCiUpVlSfspP+Sk/5af8lJ/yU37Kz4/+/P9U49NZAOABAA==
+          USB_ARCHIVE
+          patch -p1 <<'DOH_READY_PATCH'
+          --- a/feeds/packages/net/https-dns-proxy/files/etc/init.d/https-dns-proxy
+          +++ b/feeds/packages/net/https-dns-proxy/files/etc/init.d/https-dns-proxy
+          @@ -11,9 +11,10 @@
+           
+           if type extra_command 1>/dev/null 2>&1; then
+           	extra_command 'version' 'Show version information'
+          +	extra_command 'usb_dns_policy' 'Apply readiness-controlled DNS policy'
+           else
+           # shellcheck disable=SC2034
+          -	EXTRA_COMMANDS='version'
+          +	EXTRA_COMMANDS='version usb_dns_policy'
+           fi
+           
+           readonly PKG_VERSION='dev-test'
+          @@ -49,6 +50,7 @@
+           canary_domains_icloud=
+           canary_domains_mozilla=
+           dnsmasq_config_update=
+          +usb_doh_fallback=
+           force_dns=
+           force_dns_port=
+           notrack_dns=
+          @@ -247,7 +249,24 @@
+           	[ "$force_ip_family" = 'ipv4' ] && xappend '-4'
+           }
+           
+          +# No stale DoH-only DNS configuration before the proxy actually answers.
+          +usb_waiting_for_doh() {
+          +	[ "$usb_doh_fallback" = 1 ] && [ ! -f /tmp/usb-doh-ready ]
+          +}
+          +
+          +usb_dns_policy() {
+          +	load_package_config
+          +	[ "$usb_doh_fallback" = 1 ] || return 0
+          +	dhcp_backup 'create'
+          +	if uci_changes 'dhcp'; then
+          +		uci_commit 'dhcp' && dnsmasq_restart || return 1
+          +	fi
+          +	return 0
+          +}
+          +
+           boot() {
+          +	rm -f /tmp/usb-doh-ready
+          +	usb_dns_policy
+           	rc_procd start_service 'on_boot' && service_started 'on_boot'
+           }
+           
+          @@ -264,6 +283,7 @@
+           	config_get_bool global_force_http3     'config' 'force_http3' '0'
+           	config_get global_force_ip_family      'config' 'force_ip_family' 'auto'
+           	config_get dnsmasq_config_update       'config' 'dnsmasq_config_update' '*'
+          +	config_get_bool usb_doh_fallback 'config' 'usb_doh_fallback' '0'
+           	config_get force_dns_port              'config' 'force_dns_port' '53 853'
+           	config_get force_dns_src_interface     'config' 'force_dns_src_interface' 'lan'
+           	config_get global_listen_addr          'config' 'listen_addr' '127.0.0.1'
+          @@ -434,6 +454,7 @@
+           }
+           
+           stop_service() {
+          +	rm -f /tmp/usb-doh-ready
+           	local param="$1"
+           	local canaryDomains
+           	local _error=
+          @@ -465,6 +486,10 @@
+           			wan6="${wan6:-wan6}"
+           		fi
+           		output "Setting trigger${wan6:+s} for $wan ${wan6:+${wan6} }"
+          +		# QModem names its own connections dynamically. Refresh on any interface-up.
+          +		if [ "$(uci -q get https-dns-proxy.config.usb_doh_fallback)" = 1 ]; then
+          +			procd_add_raw_trigger "interface.*.up" 5000 "/etc/init.d/${packageName}" reload 'on_interface_up'
+          +		fi
+           		for i in $wan $wan6; do
+           			procd_add_interface_trigger "interface.*" "$i" "/etc/init.d/${packageName}" reload 'on_interface_trigger' && output_ok || output_fail
+           		done
+          @@ -503,7 +528,9 @@
+           				0.0.0.0|::ffff:0.0.0.0) address='127.0.0.1';;
+           				::) address='::1';;
+           			esac
+          -			uci_add_list_if_new 'dhcp' "$cfg" 'server' "${address}#${port}"
+          +			if ! usb_waiting_for_doh; then
+          +				uci_add_list_if_new 'dhcp' "$cfg" 'server' "${address}#${port}"
+          +			fi
+           			uci_add_list_if_new 'dhcp' "$cfg" 'doh_server' "${address}#${port}"
+           		;;
+           		remove)
+          @@ -530,6 +557,10 @@
+           			else
+           				uci_set 'dhcp' "$cfg" 'doh_backup_noresolv' "$(uci_get 'dhcp' "$cfg" noresolv)"
+           			fi
+          +		fi
+          +		if usb_waiting_for_doh; then
+          +			uci_set 'dhcp' "$cfg" 'noresolv' 0
+          +		else
+           			uci_set 'dhcp' "$cfg" 'noresolv' 1
+           		fi
+           		if [ -z "$(uci_get 'dhcp' "$cfg" 'doh_backup_server')" ]; then
+          @@ -538,10 +569,30 @@
+           			fi
+           			for i in $(uci_get 'dhcp' "$cfg" 'server'); do
+           				uci_add_list 'dhcp' "$cfg" 'doh_backup_server' "$i"
+          -				if [ "$i" = "$(echo "$i" | tr -d /\#)" ]; then
+          +				if ! usb_waiting_for_doh && [ "$i" = "$(echo "$i" | tr -d /\#)" ]; then
+           					uci_remove_list 'dhcp' "$cfg" 'server' "$i"
+           				fi
+           			done
+          +		fi
+          +		if [ "$usb_doh_fallback" = 1 ]; then
+          +			if usb_waiting_for_doh; then
+          +				for i in $(uci_get 'dhcp' "$cfg" 'doh_server'); do
+          +					uci_remove_list 'dhcp' "$cfg" 'server' "$i"
+          +				done
+          +				for i in $(uci_get 'dhcp' "$cfg" 'doh_backup_server'); do
+          +					case "$i" in *#*) continue;; esac
+          +					uci_add_list_if_new 'dhcp' "$cfg" 'server' "$i"
+          +				done
+          +			else
+          +				for i in $(uci_get 'dhcp' "$cfg" 'doh_backup_server'); do
+          +					if [ "$i" = "$(echo "$i" | tr -d /\#)" ]; then
+          +						uci_remove_list 'dhcp' "$cfg" 'server' "$i"
+          +					fi
+          +				done
+          +				for i in $(uci_get 'dhcp' "$cfg" 'doh_server'); do
+          +					uci_add_list_if_new 'dhcp' "$cfg" 'server' "$i"
+          +				done
+          +			fi
+           		fi
+           		return 0
+           	}
+          DOH_READY_PATCH
+          sed -i 's/^PKG_RELEASE:=1$/PKG_RELEASE:=2/' feeds/packages/net/https-dns-proxy/Makefile
+          grep -Fxq 'PKG_RELEASE:=2' feeds/packages/net/https-dns-proxy/Makefile
+          sh -n feeds/packages/net/https-dns-proxy/files/etc/init.d/https-dns-proxy
+          sh -n package/local/usb-doh-guard/files/usr/libexec/usb-doh-guard
+          # A new feed URL and key for every build attempt. Never overwrite an older feed.
+          FEED_TAG="usb-feed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          FEED_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/tags/${FEED_TAG}/packages.adb"
+          sed -i "s|%U/targets/%S/packages/packages.adb|$FEED_URL|" include/feeds.mk
+          grep -Fq "$FEED_URL" include/feeds.mk
+          # Distinct trust key for each build, independent of saved configuration.
+          python3 - "$FEED_TAG" <<'PYTHON'
+          import pathlib,sys
+          p=pathlib.Path("package/base-files/Makefile")
+          s=p.read_text()
+          old="$(CP) $(BUILD_KEY_APK_PUB) $(1)/etc/apk/keys/"
+          new="$(INSTALL_DATA) $(BUILD_KEY_APK_PUB) $(1)/etc/apk/keys/" + sys.argv[1] + ".pem"
+          assert s.count(old)==1
+          p.write_text(s.replace(old,new))
+          PYTHON
+          # Migrate even a retained distfeeds.list on sysupgrade. Other feeds unchanged.
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/98-usb-package-feed <<'FEEDS'
+          #!/bin/sh
+          file=/etc/apk/repositories.d/distfeeds.list
+          [ -f "$file" ] || exit 1
+          tmp="$file.usb-new"
+          awk '!/downloads\.openwrt\.org\/.*\/targets\/mediatek\/filogic\/(packages|kmods\/[^\/]+)\/packages\.adb/ && !/raw\.githubusercontent\.com\/[^\/]+\/[^\/]+\/refs\/tags\/usb-feed-[0-9]+-[0-9]+\/packages\.adb/' "$file" > "$tmp" || exit 1
+          FEEDS
+          printf "printf '%%s\\\\n' '%s' >> \"\$tmp\" || exit 1\nmv \"\$tmp\" \"\$file\" || exit 1\nexit 0\n" "$FEED_URL" >> files/etc/uci-defaults/98-usb-package-feed
+          chmod 755 files/etc/uci-defaults/98-usb-package-feed
+          cat > .config <<'CONFIG'
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_filogic=y
+          CONFIG_TARGET_mediatek_filogic_DEVICE_huasifei_wh3000-pro-emmc=y
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_ALL_NONSHARED=y
+          CONFIG_ALL_KMODS=y
+          CONFIG_SIGNED_PACKAGES=y
+          CONFIG_LUCI_LANG_ru=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_pciutils=y
+          CONFIG_PACKAGE_umbim=y
+          CONFIG_PACKAGE_mbim-utils=y
+          CONFIG_PACKAGE_luci-proto-mbim=y
+          CONFIG_PACKAGE_uqmi=y
+          CONFIG_PACKAGE_qmodem=y
+          CONFIG_PACKAGE_luci-app-qmodem-next=y
+          CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y
+          CONFIG_PACKAGE_kmod-usb-serial-option=y
+          CONFIG_PACKAGE_kmod-usb-net-rndis=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ether=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=y
+          CONFIG_PACKAGE_usb-modeswitch=y
+          CONFIG_PACKAGE_usbutils=y
+          CONFIG_PACKAGE_modemmanager=y
+          CONFIG_PACKAGE_luci-proto-modemmanager=y
+          CONFIG_PACKAGE_luci-proto-qmi=y
+          CONFIG_PACKAGE_luci-app-compal-usb=y
+          CONFIG_PACKAGE_usb-doh-guard=y
+          CONFIG_PACKAGE_luci-i18n-base-ru=y
+          CONFIG_PACKAGE_b4=y
+          CONFIG_PACKAGE_https-dns-proxy=y
+          CONFIG_PACKAGE_luci-app-https-dns-proxy=y
+          CONFIG_PACKAGE_luci-i18n-https-dns-proxy-ru=y
+          CONFIG_PACKAGE_wget-ssl=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_kmod-nft-queue=y
+          CONFIG_PACKAGE_kmod-nft-nat=y
+          CONFIG_PACKAGE_kmod-nft-compat=y
+          CONFIG_PACKAGE_kmod-nf-conntrack=y
+          CONFIG_PACKAGE_kmod-nf-conntrack-netlink=y
+          CONFIG_PACKAGE_jq=y
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
+          CONFIG_PACKAGE_kmod-nft-socket=y
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_kmod-ipt-nat=y
+          CONFIG_PACKAGE_iperf3=y
+          CONFIG_PACKAGE_luci-i18n-package-manager-ru=y
+          CONFIG_PACKAGE_wpad-basic-mbedtls=y
+          CONFIG_PACKAGE_iw=y
+          CONFIG_PACKAGE_wireless-regdb=y
+          CONFIG_PACKAGE_qmodem_INCLUDE_generic-qmi-wwan=y
+          CONFIG_PACKAGE_tom_modem_EARLY_RETURN=y
+          CONFIG_PACKAGE_tom_modem_ENABLE_UBUS_DAEMON=y
+          CONFIG_MODEMMANAGER_WITH_QMI=y
+          CONFIG_MODEMMANAGER_WITH_MBIM=y
+          CONFIG_TARGET_ROOTFS_PARTSIZE=448
+          # CONFIG_PACKAGE_qmodem_INCLUDE_ADD_PCI_SUPPORT is not set
+          # CONFIG_PACKAGE_kmod-qmi_wwan_q is not set
+          # CONFIG_PACKAGE_kmod-qmi_wwan_f is not set
+          # CONFIG_PACKAGE_kmod-qmi_wwan_s is not set
+          CONFIG
+          make defconfig
+          for sym in TARGET_mediatek_filogic_DEVICE_huasifei_wh3000-pro-emmc PACKAGE_luci PACKAGE_pciutils PACKAGE_umbim PACKAGE_mbim-utils PACKAGE_luci-proto-mbim PACKAGE_uqmi PACKAGE_qmodem PACKAGE_luci-app-qmodem-next PACKAGE_kmod-usb-net-qmi-wwan PACKAGE_kmod-usb-serial-option PACKAGE_kmod-usb-net-rndis PACKAGE_kmod-usb-net-cdc-ether PACKAGE_kmod-usb-net-cdc-mbim PACKAGE_kmod-usb-net-cdc-ncm PACKAGE_usb-modeswitch PACKAGE_usbutils PACKAGE_modemmanager PACKAGE_luci-proto-modemmanager PACKAGE_luci-proto-qmi PACKAGE_luci-app-compal-usb PACKAGE_usb-doh-guard PACKAGE_luci-i18n-base-ru PACKAGE_b4 PACKAGE_https-dns-proxy PACKAGE_luci-app-https-dns-proxy PACKAGE_luci-i18n-https-dns-proxy-ru PACKAGE_wget-ssl PACKAGE_curl PACKAGE_kmod-nft-queue PACKAGE_kmod-nft-nat PACKAGE_kmod-nft-compat PACKAGE_kmod-nf-conntrack PACKAGE_kmod-nf-conntrack-netlink PACKAGE_jq PACKAGE_kmod-nft-tproxy PACKAGE_kmod-nft-socket PACKAGE_kmod-tun PACKAGE_kmod-ipt-nat PACKAGE_iperf3 PACKAGE_luci-i18n-package-manager-ru PACKAGE_wpad-basic-mbedtls PACKAGE_iw PACKAGE_wireless-regdb PACKAGE_qmodem_INCLUDE_generic-qmi-wwan PACKAGE_tom_modem_EARLY_RETURN PACKAGE_tom_modem_ENABLE_UBUS_DAEMON MODEMMANAGER_WITH_QMI MODEMMANAGER_WITH_MBIM; do
+            grep -Fxq "CONFIG_${sym}=y" .config || { echo "Missing config: $sym"; exit 1; }
+          done
+          ! grep -Fxq 'CONFIG_PACKAGE_kmod-pcie_mhi=y' .config
+          ! grep -Fxq 'CONFIG_PACKAGE_kmod-mhi-pci-generic=y' .config
+          ! grep -Fxq 'CONFIG_PACKAGE_luci-app-qmodem=y' .config
+          grep -Fxq 'CONFIG_ALL_KMODS=y' .config
+          grep -Fxq 'CONFIG_ALL_NONSHARED=y' .config
+          grep -Fxq 'CONFIG_SIGNED_PACKAGES=y' .config
+          printf 'Optional kmods selected: '; grep -c '^CONFIG_PACKAGE_kmod-.*=m$' .config
+          make -j"$(nproc)" download
+          make -j"$(nproc)" V=s
+          out=bin/targets/mediatek/filogic
+          mkdir -p ../firmware
+          cp "$out"/*huasifei_wh3000-pro-emmc*squashfs-sysupgrade.bin ../firmware/
+          cp "$out"/*huasifei_wh3000-pro-emmc*initramfs-kernel.bin ../firmware/
+          shopt -s nullglob
+          manifests=("$out"/*huasifei_wh3000-pro-emmc*.manifest)
+          if [ "${#manifests[@]}" -eq 0 ]; then manifests=("$out"/*.manifest); fi
+          test "${#manifests[@]}" -gt 0
+          cp "${manifests[0]}" ../firmware/packages.manifest
+          for pkg in luci pciutils umbim mbim-utils luci-proto-mbim uqmi qmodem luci-app-qmodem-next kmod-usb-net-qmi-wwan kmod-usb-serial-option kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-mbim kmod-usb-net-cdc-ncm usb-modeswitch usbutils modemmanager luci-proto-modemmanager luci-proto-qmi luci-app-compal-usb usb-doh-guard luci-i18n-base-ru b4 https-dns-proxy luci-app-https-dns-proxy luci-i18n-https-dns-proxy-ru wget-ssl curl kmod-nft-queue kmod-nft-nat kmod-nft-compat kmod-nf-conntrack kmod-nf-conntrack-netlink jq kmod-nft-tproxy kmod-nft-socket kmod-tun kmod-ipt-nat iperf3 luci-i18n-package-manager-ru wpad-basic-mbedtls iw wireless-regdb; do
+            awk '{print $1}' ../firmware/packages.manifest | grep -Fx "$pkg" >/dev/null || { echo "Package missing from image: $pkg"; exit 1; }
+          done
+          git -C feeds/qmodem rev-parse HEAD > ../firmware/qmodem-commit.txt
+          git -C feeds/qmodem diff > ../firmware/qmodem-usb.patch
+          git -C feeds/packages diff > ../firmware/package-patches.diff
+          cp .config ../firmware/build.config
+          cp feeds.conf ../firmware/feeds.conf
+          # Collect the actual APKs made in the same build. Do not use official kmods.
+          mkdir -p ../feed
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import hashlib,shutil
+          dest=Path("../feed")
+          def hashfile(p):
+              return hashlib.file_digest(p.open("rb"),"sha256").hexdigest()
+          for p in sorted(Path("bin").rglob("*.apk")):
+              if not p.is_file(): continue
+              q=dest/p.name
+              if q.exists():
+                  assert hashfile(p)==hashfile(q), f"Conflicting APK: {p.name}"
+              else:
+                  shutil.copyfile(p,q)
+          packages=list(dest.glob("*.apk"))
+          modules=list(dest.glob("kmod-*.apk"))
+          assert len(modules)>100, f"Only {len(modules)} kernel modules built"
+          assert all(p.stat().st_size<95*1024**2 for p in packages), "APK exceeds GitHub file limit"
+          assert sum(p.stat().st_size for p in packages)<900*1024**2, "Feed too large for small GitHub repository"
+          print(f"Feed: {len(packages)} APKs, {len(modules)} kernel modules")
+          PYTHON
+          hostapk="$PWD/staging_dir/host/bin/apk"
+          signing_key="$PWD/private-key.pem"
+          test -s private-key.pem
+          test -s public-key.pem
+          cp public-key.pem "../feed/$FEED_TAG.pem"
+          cp public-key.pem "../firmware/$FEED_TAG.pem"
+          printf '%s\n' "$FEED_URL" > ../firmware/repository-url.txt
+          cp ../firmware/repository-url.txt ../feed/
+          printf '%s\n' "$GITHUB_SHA" > ../feed/source-commit.txt
+          # Sign the published index with the key embedded in THIS image.
+          (cd ../feed && "$hostapk" mkndx --allow-untrusted --sign "$signing_key" --output packages.adb *.apk)
+          mkdir -p ../verify-keys
+          cp public-key.pem ../verify-keys/
+          "$hostapk" --keys-dir "$PWD/../verify-keys" verify ../feed/packages.adb
+          "$hostapk" adbdump --format json ../feed/packages.adb > ../feed-index.json
+          python3 - <<'PYTHON'
+          import json
+          from pathlib import Path
+          pkgs=json.loads(Path("../feed-index.json").read_text())["packages"]
+          kernel=[p["version"] for p in pkgs if p["name"]=="kernel"]
+          installed=[l.split()[-1] for l in Path("../firmware/packages.manifest").read_text().splitlines() if l.startswith("kernel - ")]
+          assert len(kernel)==1 and kernel==installed, (kernel,installed)
+          mismatched=[p["name"] for p in pkgs if p["name"].startswith("kmod-") and "kernel="+kernel[0] not in p.get("depends",[])]
+          assert not mismatched, f"Mismatched kernel ABI: {mismatched}"
+          Path("../firmware/kernel-version.txt").write_text(kernel[0]+"\n")
+          print("Kernel ABI for all modules:",kernel[0])
+          PYTHON
+          # Validate that the firmware is configured for the expected feed.
+          grep -Fl "$FEED_URL" "$(find build_dir -path '*/root-*/etc/apk/repositories.d/distfeeds.list' -print -quit)"
+          find build_dir -path "*/root-*/etc/apk/keys/$FEED_TAG.pem" -print -quit | grep -q .
+          cd ../firmware
+          sha256sum *.bin > SHA256SUMS
+      - name: Upload firmware
+        uses: actions/upload-artifact@v6
+        with:
+          name: WH3000-PRO-USB-Unified-v1.0
+          path: firmware/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: Upload signed package repository
+        uses: actions/upload-artifact@v6
+        with:
+          name: usb-apk-feed
+          path: feed/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download firmware
+        uses: actions/download-artifact@v7
+        with:
+          name: WH3000-PRO-USB-Unified-v1.0
+          path: firmware
+      - name: Download APK repository
+        uses: actions/download-artifact@v7
+        with:
+          name: usb-apk-feed
+          path: feed
+      - name: Publish immutable feed and firmware release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          FEED_URL="$(cat firmware/repository-url.txt)"
+          FEED_TAG="${FEED_URL%/packages.adb}"
+          FEED_TAG="${FEED_TAG##*/}"
+          [[ "$FEED_TAG" =~ ^usb-feed-${GITHUB_RUN_ID}-[0-9]+$ ]]
+          test "$FEED_URL" = "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/tags/${FEED_TAG}/packages.adb"
+          test -s "feed/packages.adb"
+          (cd firmware && sha256sum -c SHA256SUMS)
+          # New independent commit; main and all earlier feeds stay unchanged.
+          cd feed
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config pack.threads 2
+          git add -- .
+          git commit -qm "Signed Huasifei WH3000 Pro eMMC package repository $FEED_TAG"
+          remote="https://github.com/${GITHUB_REPOSITORY}.git"
+          if ! git ls-remote --exit-code "$remote" "refs/tags/$FEED_TAG" >/dev/null; then
+            git -c credential.helper= -c 'credential.helper=!f() { echo username=x-access-token; echo password="$GH_TOKEN"; }; f' push "$remote" "HEAD:refs/tags/$FEED_TAG"
+          fi
+          # Verify public download before releasing firmware that relies on it.
+          curl -fsSL --retry 8 --retry-all-errors --retry-delay 5 "$FEED_URL" -o ../published.adb
+          cmp packages.adb ../published.adb
+          sample="$(find . -maxdepth 1 -name 'kmod-usb-net-qmi-wwan-*.apk' -printf '%f\n' | head -1)"
+          test -n "$sample"
+          curl -fsSL --retry 5 --retry-all-errors "${FEED_URL%/packages.adb}/$sample" -o ../published.apk
+          cmp "$sample" ../published.apk
+          cd ..
+          if gh release view "$FEED_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            test "$(gh release view "$FEED_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+            gh release upload "$FEED_TAG" --repo "$GITHUB_REPOSITORY" --clobber firmware/*
+          else
+            gh release create "$FEED_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Huasifei WH3000 Pro eMMC USB Unified v1.0 ($FEED_TAG)" --notes "OpenWrt 25.12.6 / Huasifei WH3000 Pro eMMC / RM520N-GLAA and FM350-GL via QModem-next / Compal RXM-G1 via scoped ModemManager / B4 v1.90.1. QModem source: https://github.com/FUjr/QModem/tree/cf4185da37e4b4c55d91508b359baaccb0ed8a86. B4 source: https://github.com/DanielLavrushin/b4/tree/v1.90.1. Signed APK feed: $FEED_URL. Source commit: $GITHUB_SHA. Install via LuCI or apk add; kernel changes require sysupgrade." firmware/*
+          fi
+          gh release edit "$FEED_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
