@@ -1,3 +1,4 @@
+# MWAN3 build repair: verified archive SHA256 and OpenWrt build dependency name.
 # MWAN3 R7: native nftables v3.6.12-1; wired WAN first, metric 10; cellular fallback.
 # v1.7.28: operator/modem time bootstrap; stock NTP remains independent fallback.
 # v1.7.28: DNS-independent NTP, DoH recovery after clock correction, persistent working clock.
@@ -1390,6 +1391,11 @@ jobs:
           test "$(git -C feeds/packages/net/mwan3 rev-parse HEAD)" = cdd4fc56f4de9ccf56d40d6dc04a5b6a4e5a0ae6
           test "$(git -C feeds/luci/applications/luci-app-mwan3 rev-parse HEAD)" = 1e8513a69cff32da3dd82c342151cdb4a991c2b7
           grep -Fxq 'PKG_VERSION:=3.6.12' feeds/packages/net/mwan3/Makefile
+          # OpenWrt 25.12 names the build package libnetfilter-conntrack (not libnetfilter_conntrack).
+          test -f package/libs/libnetfilter-conntrack/Makefile
+          grep -Fxq 'PKG_BUILD_DEPENDS:=libnetfilter_conntrack libmnl' feeds/packages/net/mwan3/Makefile
+          sed -i 's/^PKG_BUILD_DEPENDS:=libnetfilter_conntrack libmnl$/PKG_BUILD_DEPENDS:=libnetfilter-conntrack libmnl/' feeds/packages/net/mwan3/Makefile
+          grep -Fxq 'PKG_BUILD_DEPENDS:=libnetfilter-conntrack libmnl' feeds/packages/net/mwan3/Makefile
           grep -Fxq 'PKG_SRC_SUFFIX:=3.6.12' feeds/luci/applications/luci-app-mwan3/Makefile
           sed -i 's/^PKG_SRC_PREFIX:=.*$/PKG_SRC_PREFIX:=26.999/' feeds/luci/applications/luci-app-mwan3/Makefile
           ln -sfn ../../../feeds/packages/net/mwan3 package/feeds/packages/mwan3
@@ -4416,7 +4422,7 @@ jobs:
           G3LMpYl8g0UMyVmvJj1O5aIjPswzPCYTJTB4pj49Cb10961on8B4igfMxWnP6AEhCxiMq6130k7r
           T59UpjtlN0MgEAgEAoFAIBAIBAKBQCAQCAQCgUAgEAj+L34AG9ohjADwDwA=
           V17_OVERLAY
-          echo "46df6f7ca7099aa576285c472fce04af14789cccb1f1691177eb7d2f6293b0e7  ../v17-overlay.tar.gz" | sha256sum -c -
+          echo "6e150c89fe9d98c0c580e5d30404ade5d64ab67c9f0e488d2688f7d6aff8409d  ../v17-overlay.tar.gz" | sha256sum -c -
           tar -xzf ../v17-overlay.tar.gz -C files --no-same-owner
           sh -n files/usr/libexec/rpcd/compal_usb
           sh -n files/usr/libexec/compal-boot
