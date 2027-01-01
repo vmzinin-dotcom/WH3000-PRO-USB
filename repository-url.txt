@@ -1,0 +1,1 @@
+https://raw.githubusercontent.com/vmzinin-dotcom/WH3000-PRO-USB/refs/tags/usb-feed-53113751951-1/packages.adb
